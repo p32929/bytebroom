@@ -31,7 +31,7 @@ pub struct Node {
 
 // ponytail: hardlinks and APFS clones are counted once per path, same as `du` without
 // dedup, so totals can exceed real disk usage. Track inodes if that ever matters.
-fn scan(path: &Path, name: String, devs: [u64; 2], seen: &AtomicU64) -> Node {
+fn scan(path: &Path, name: String, devs: &[u64], seen: &AtomicU64) -> Node {
     let mut node = Node { name, size: 0, is_dir: true, markers: 0, children: Vec::new() };
     let Ok(entries) = std::fs::read_dir(path) else { return node };
     let mut dirs = Vec::new();
@@ -41,9 +41,11 @@ fn scan(path: &Path, name: String, devs: [u64; 2], seen: &AtomicU64) -> Node {
         let name = e.file_name().to_string_lossy().into_owned();
         if md.is_dir() {
             let p = e.path();
-            // Stay on this disk (skips network mounts and external drives). /System/Volumes
-            // holds the same data volume again under another name, so it would double count.
+            // Stay on the disks we were given (skips network mounts and the simulator images).
+            // /System/Volumes holds the same data volume again under another name, so it would
+            // double count.
             if devs.contains(&md.dev()) && p != Path::new("/System/Volumes") {
+                node.markers |= rules::dir_marker(&name);
                 dirs.push((p, name));
             }
         } else {
@@ -835,10 +837,13 @@ impl eframe::App for App {
 /// Scans the whole disk and returns what can be deleted.
 fn scan_disk(home: &Path, seen: &AtomicU64) -> Vec<Group> {
     // On macOS "/" is a small read-only system volume and everything else (/Users,
-    // /Library, /private, …) lives on a second data volume, so allow both.
-    let dev = |p: &str| std::fs::metadata(p).map(|m| m.dev()).unwrap_or(0);
+    // /Library, /private, …) lives on a second data volume, so allow both, plus any
+    // writable drive plugged in under /Volumes.
+    let dev = |p: &Path| std::fs::metadata(p).map(|m| m.dev()).unwrap_or(0);
+    let mut devs = vec![dev(Path::new("/")), dev(Path::new("/System/Volumes/Data"))];
+    devs.extend(external_volumes().iter().map(|p| dev(p)));
     let root = Path::new("/");
-    let tree = scan(root, "/".into(), [dev("/"), dev("/System/Volumes/Data")], seen);
+    let tree = scan(root, "/".into(), &devs, seen);
     let mut groups = rules::classify(&tree, root, home);
     // Second opinion for project folders: if git tracks files inside one, it is source, not junk.
     for g in groups.iter_mut().filter(|g| g.name == rules::PROJECT_GROUP) {
@@ -854,6 +859,22 @@ fn scan_disk(home: &Path, seen: &AtomicU64) -> Vec<Group> {
     groups.retain(|g| !g.items.is_empty());
     groups.extend(apps::find_apps(&tree, home));
     groups
+}
+
+/// Writable, local drives mounted under /Volumes. Network shares and read-only disk images are
+/// skipped: a delete there would fail, or would not be ours to clean.
+fn external_volumes() -> Vec<PathBuf> {
+    let Ok(out) = Command::new("mount").output() else { return Vec::new() };
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|line| {
+            // Lines look like: "/dev/disk4s2 on /Volumes/NAME (apfs, local, journaled)"
+            let (_, rest) = line.split_once(" on ")?;
+            let (point, options) = rest.rsplit_once(" (")?;
+            let writable_local = options.contains("local") && !options.contains("read-only");
+            (point.starts_with("/Volumes/") && writable_local).then(|| PathBuf::from(point))
+        })
+        .collect()
 }
 
 /// True only when the folder is in a git repository whose ignore rules cover it.
@@ -929,7 +950,7 @@ mod tests {
 
         let dev = std::fs::metadata(&dir).unwrap().dev();
         let seen = AtomicU64::new(0);
-        let root = scan(&dir, "root".into(), [dev, dev], &seen);
+        let root = scan(&dir, "root".into(), &[dev, dev], &seen);
         std::fs::remove_dir_all(&dir).unwrap();
 
         assert_eq!(root.children[0].name, "big");

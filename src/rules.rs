@@ -27,6 +27,18 @@ pub const ZIG: u32 = 1 << 12;
 pub const STACK: u32 = 1 << 13; // Haskell
 pub const GODOT: u32 = 1 << 14;
 pub const PYVENV: u32 = 1 << 15; // this folder itself IS a Python virtual environment
+pub const TERRAFORM: u32 = 1 << 16; // Terraform (*.tf)
+pub const SERVERLESS: u32 = 1 << 17; // Serverless Framework
+pub const SAM: u32 = 1 << 18; // AWS SAM
+pub const UNITY: u32 = 1 << 19; // Unity game project
+
+/// Marker for a folder that proves its parent is a project, by the folder's name.
+pub fn dir_marker(dir_name: &str) -> u32 {
+    match dir_name {
+        "ProjectSettings" => UNITY,
+        _ => 0,
+    }
+}
 
 pub fn marker(file_name: &str) -> u32 {
     match file_name {
@@ -45,8 +57,11 @@ pub fn marker(file_name: &str) -> u32 {
         "stack.yaml" => STACK,
         "project.godot" => GODOT,
         "pyvenv.cfg" => PYVENV,
+        "serverless.yml" | "serverless.yaml" | "serverless.ts" | "serverless.json" => SERVERLESS,
+        "samconfig.toml" => SAM,
         _ => match Path::new(file_name).extension().and_then(|e| e.to_str()) {
             Some("csproj" | "fsproj" | "vbproj" | "sln") => DOTNET,
+            Some("tf") => TERRAFORM,
             _ => 0,
         },
     }
@@ -87,6 +102,7 @@ const DOWNLOADS: usize = 9;
 const TEMP: usize = 10;
 const BACKUPS: usize = 11;
 const CHECK_CACHE: usize = 12;
+const TOOLCHAINS: usize = 13;
 
 const GROUPS: &[(&str, bool)] = &[
     ("App caches", true),
@@ -102,6 +118,7 @@ const GROUPS: &[(&str, bool)] = &[
     ("Temporary files", false),
     ("Backups and archives", false),
     ("Caches worth checking", false),
+    ("Installed language versions", false),
 ];
 
 #[derive(Clone, Copy)]
@@ -166,6 +183,26 @@ const PATH_RULES: &[(&str, usize, bool, &str)] = &[
     ("/private/tmp", TEMP, true, "Temporary files. Could be in use by a running app; macOS clears this on restart."),
     ("~/Library/Application Support/MobileSync/Backup", BACKUPS, true, "An iPhone/iPad backup. Gone for good once deleted."),
     ("~/Library/Developer/Xcode/Archives", BACKUPS, true, "Archived app builds. Needed to symbolicate crashes of released versions."),
+    // Package and tool caches. Nothing here is marked safe: a rebuild refills them, but offline
+    // work or a slow first build can suffer, and some tools keep data beside the cache.
+    ("~/.npm/_npx", CHECK_CACHE, true, "npx's copies of packages it has run. Downloaded again the next time npx runs them."),
+    ("~/.nuget/packages", CHECK_CACHE, false, ".NET global package cache. Restored again on the next build, but offline builds fail until then."),
+    ("~/.ccache", CHECK_CACHE, false, "C/C++ compile cache. Builds are slower until it refills."),
+    ("~/.ivy2/cache", CHECK_CACHE, false, "Scala/JVM dependency cache. sbt and Ivy download it again."),
+    ("~/.cargo/git", CHECK_CACHE, false, "Rust git dependencies. Cargo fetches them again on the next build."),
+    ("~/.terraform.d/plugin-cache", CHECK_CACHE, false, "Terraform provider cache. Downloaded again on the next `terraform init`."),
+    // Environments can link into these folders, so deleting the whole folder may break them.
+    // `conda clean --tarballs` removes only the downloaded archives.
+    ("~/miniconda3/pkgs", CHECK_CACHE, false, "Conda package cache. Environments can link into it; deleting it can break them."),
+    ("~/anaconda3/pkgs", CHECK_CACHE, false, "Conda package cache. Environments can link into it; deleting it can break them."),
+    ("~/opt/miniconda3/pkgs", CHECK_CACHE, false, "Conda package cache. Environments can link into it; deleting it can break them."),
+    ("~/.local/share/uv/python", CHECK_CACHE, true, "A Python version installed by uv. Virtual environments that use it stop working."),
+    ("~/Library/Android/sdk/system-images", EMULATORS, true, "An Android emulator system image. Android Studio downloads it again; emulators that use it stop working."),
+    ("~/.local/share/containers", VMS, false, "Podman images, containers and volumes. Lost once deleted."),
+    // Installed language versions: not caches, so they need reinstalling if deleted.
+    ("~/.nvm/versions/node", TOOLCHAINS, true, "An installed Node.js version. Reinstall it if a project needs it."),
+    ("~/.pyenv/versions", TOOLCHAINS, true, "An installed Python version. Reinstall it if a project needs it."),
+    ("~/.rustup/toolchains", TOOLCHAINS, true, "An installed Rust toolchain. `rustup toolchain install` brings it back."),
 ];
 
 // Folders inside a project that a build or install recreates: (folder name, project kinds,
@@ -223,6 +260,22 @@ const PROJECT_RULES: &[(&str, u32, bool, &str)] = &[
     ("zig-out", ZIG, true, "Zig build output (ignored by git). Recreated on the next build."),
     (".stack-work", STACK, false, "Haskell Stack build output. `stack build` recreates it."),
     (".godot", GODOT, false, "Godot import cache. Rebuilt when the project is opened."),
+    // Frameworks and tools whose output is rebuilt by the next build or deploy.
+    (".docusaurus", PKG_JSON, false, "Docusaurus build cache. Recreated on the next build."),
+    (".astro", PKG_JSON, false, "Astro build cache. Recreated on the next build."),
+    (".nyc_output", PKG_JSON, false, "Coverage data from nyc. Recreated on the next test run."),
+    ("storybook-static", PKG_JSON, true, "Storybook build output (ignored by git). Recreated on the next build."),
+    (".serverless", SERVERLESS, false, "Serverless Framework packages. Recreated on the next deploy."),
+    (".aws-sam", SAM, false, "AWS SAM build output. Recreated on the next `sam build`."),
+    (".eggs", PYTHON, false, "Python setup dependencies. Downloaded again on the next setup run."),
+    ("htmlcov", PYTHON, true, "Coverage HTML report (ignored by git). Recreated on the next test run."),
+];
+
+// Same idea as PROJECT_RULES, but these hold data a rebuild only brings back slowly or with
+// network access, so they are listed under "look first" instead of as safe.
+const PROJECT_CHECK_RULES: &[(&str, u32, &str)] = &[
+    (".terraform", TERRAFORM, "Terraform providers and modules. `terraform init` downloads them again, which needs network access."),
+    ("Library", UNITY, "Unity import cache. Rebuilt when the project opens, which can take hours for a large project."),
 ];
 
 const CACHE_DIR_NAMES: &[&str] = &["Cache", "Caches", "Code Cache", "GPUCache", "CachedData"];
@@ -286,10 +339,21 @@ impl Walker {
             }
             return;
         }
+        // Python writes this bytecode cache on every import, in whichever package it belongs to.
+        if in_projects && node.name == "__pycache__" {
+            let why = "Python bytecode cache. Rebuilt on the next import.";
+            self.add(node, path.to_path_buf(), Rule { needs_ignore: false, group: CHECK_CACHE, each_child: false, why });
+            return;
+        }
         if in_projects {
             let hit = PROJECT_RULES.iter().find(|(n, m, _, _)| *n == node.name && m & parent_markers != 0);
             if let Some(&(_, _, needs_ignore, why)) = hit {
                 self.add(node, path.to_path_buf(), Rule { needs_ignore, group: PROJECT, each_child: false, why });
+                return;
+            }
+            let check = PROJECT_CHECK_RULES.iter().find(|(n, m, _)| *n == node.name && m & parent_markers != 0);
+            if let Some(&(_, _, why)) = check {
+                self.add(node, path.to_path_buf(), Rule { needs_ignore: false, group: CHECK_CACHE, each_child: false, why });
                 return;
             }
             // A Python virtual environment is identified by the pyvenv.cfg inside it, whatever it
@@ -312,6 +376,9 @@ impl Walker {
         for c in node.children.iter().filter(|c| c.is_dir) {
             let zone = if at_home {
                 !c.name.starts_with('.') && c.name != "Library" && c.name != "Applications"
+            } else if path == Path::new("/") {
+                // External drives are project territory; the system folders at the top are not.
+                c.name == "Volumes"
             } else {
                 in_projects
             };
@@ -378,6 +445,7 @@ mod tests {
             dir("py", PYTHON, vec![
                 dir("myenv", PYVENV, vec![blob("x", 300)]),
                 dir(".mypy_cache", 0, vec![blob("x", 80)]),
+                dir("pkg", 0, vec![dir("__pycache__", 0, vec![blob("x", 80)])]),
             ]),
             // A virtual environment with no dependency file beside it cannot be rebuilt.
             dir("scratch", 0, vec![dir("venv", PYVENV, vec![blob("x", 300)])]),
@@ -404,8 +472,18 @@ mod tests {
             ]),
             dir(".Trash", 0, vec![blob("old.mov", 700)]),
             dir("Downloads", 0, vec![blob("installer.dmg", 900)]),
+            dir(".npm", 0, vec![dir("_npx", 0, vec![dir("pkg", 0, vec![blob("x", 300)])])]),
+            dir(".nvm", 0, vec![dir("versions", 0, vec![dir("node", 0, vec![dir("v20", 0, vec![blob("x", 300)])])])]),
+            dir("infra", TERRAFORM, vec![dir(".terraform", 0, vec![blob("provider", 200)])]),
+            dir("api", SERVERLESS, vec![dir(".serverless", 0, vec![blob("pkg", 200)])]),
+            dir("game", UNITY, vec![dir("Library", 0, vec![blob("cache", 900)])]),
+            // Same folder name, no Terraform file beside it: not a Terraform project.
+            dir("stray", 0, vec![dir(".terraform", 0, vec![blob("x", 200)])]),
         ]);
-        let root = dir("/", 0, vec![dir("Users", 0, vec![home])]);
+        let external = dir("Volumes", 0, vec![dir("Ext", 0, vec![dir("app", PKG_JSON, vec![
+            dir("node_modules", 0, vec![blob("x", 100)]),
+        ])])]);
+        let root = dir("/", 0, vec![dir("Users", 0, vec![home]), external]);
         let groups = classify(&root, Path::new("/"), Path::new("/Users/me"));
 
         // (is it listed as safe?) for a path, or None when it is not listed at all.
@@ -423,6 +501,8 @@ mod tests {
             "/Users/me/php/vendor",
             "/Users/me/web/dist",
             "/Users/me/cs/obj",
+            "/Users/me/api/.serverless",
+            "/Volumes/Ext/app/node_modules", // external drives are scanned too
         ] {
             assert_eq!(verdict(safe), Some(true), "{safe} should be safe");
         }
@@ -431,6 +511,11 @@ mod tests {
             "/Users/me/.cache/huggingface",                        // downloaded models
             "/Users/me/.Trash/old.mov",                            // permanent once deleted here
             "/Users/me/Downloads/installer.dmg",
+            "/Users/me/py/pkg/__pycache__",
+            "/Users/me/.npm/_npx/pkg",
+            "/Users/me/.nvm/versions/node/v20",
+            "/Users/me/infra/.terraform",
+            "/Users/me/game/Library",
         ] {
             assert_eq!(verdict(look_first), Some(false), "{look_first} must not be called safe");
         }
@@ -442,6 +527,7 @@ mod tests {
             "/Users/me/.pub-cache",
             "/Users/me/code/app/src",
             "/Users/me/Library/Caches/tiny",
+            "/Users/me/stray/.terraform", // no .tf file beside it
         ] {
             assert_eq!(verdict(unlisted), None, "{unlisted} must not be listed");
         }

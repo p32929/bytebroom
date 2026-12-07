@@ -67,7 +67,7 @@ xattr -dr com.apple.quarantine /Applications/ByteBroom.app
 
 **Let it see everything:** add ByteBroom under **System Settings → Privacy & Security → Full Disk Access**. Without this, macOS hides some folders and ByteBroom finds less.
 
-Releases are built for Apple Silicon Macs. On an Intel Mac, build from source.
+Releases run on both Apple Silicon and Intel Macs.
 
 ## Build from source
 
